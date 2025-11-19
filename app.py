@@ -1,314 +1,425 @@
-import json
 import requests
-from pathlib import Path
-from typing import Dict, Any, List
-
 import pandas as pd
 import streamlit as st
 
-# Must be called before any other st.* call
-st.set_page_config(
-    page_title="Splinterlands Guild Brawl Dashboard",
-    layout="wide"
-)
+API_BASE = "https://api.splinterlands.com"
 
-BASE_URL = "https://api.splinterlands.com"
-CACHE_FILE = Path("brawl_cache.json")
+# Set this to your guild id so you do not have to paste it every time
+DEFAULT_GUILD_ID = "9780675dc7e05224af937c37b30c3812d4e2ca30"
 
-
-def load_cache() -> Dict[str, Any]:
-    if CACHE_FILE.exists():
-        try:
-            with open(CACHE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            return {"tournaments": {}}
-    return {"tournaments": {}}
+# How many recent brawls we will pull detailed player data for
+MAX_BRAWLS_FOR_PLAYERS = 40
 
 
-def save_cache(cache: Dict[str, Any]) -> None:
-    try:
-        with open(CACHE_FILE, "w") as f:
-            json.dump(cache, f)
-    except Exception as e:
-        print(f"Failed to save cache: {e}")
+# --------------------------
+# Data fetch helpers
+# --------------------------
 
-
-def get_guild_brawl_records(guild_id: str) -> List[Dict[str, Any]]:
-    url = f"{BASE_URL}/guilds/brawl_records"
-    resp = requests.get(url, params={"guild_id": guild_id}, timeout=20)
+@st.cache_data(ttl=300)
+def fetch_guild_brawls(guild_id: str) -> pd.DataFrame:
+    """
+    Fetch brawl records for a guild from /guilds/brawl_records.
+    Returns a DataFrame sorted by cycle descending.
+    """
+    url = f"{API_BASE}/guilds/brawl_records"
+    params = {"guild_id": guild_id}
+    resp = requests.get(url, params=params, timeout=15)
     resp.raise_for_status()
     data = resp.json()
-    results = data.get("results", data if isinstance(data, list) else [])
-    # Sort newest first
-    results = sorted(results, key=lambda r: r.get("cycle", 0), reverse=True)
-    return results
 
-
-def fetch_brawl_detail(tournament_id: str, guild_id: str, cache: Dict[str, Any]) -> Dict[str, Any]:
-    tournaments = cache.setdefault("tournaments", {})
-    if tournament_id in tournaments:
-        return tournaments[tournament_id]
-
-    url = f"{BASE_URL}/tournaments/find_brawl"
-    resp = requests.get(url, params={"id": tournament_id, "guild_id": guild_id}, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    tournaments[tournament_id] = data
-    save_cache(cache)
-    return data
-
-
-def extract_player_rows(
-    brawl_record: Dict[str, Any],
-    brawl_detail: Dict[str, Any],
-    guild_id: str
-) -> List[Dict[str, Any]]:
-    """
-    Turn a single brawl's player entries into rows for a DataFrame.
-
-    This is written defensively since field names may vary slightly.
-    """
-    rows = []
-
-    cycle = brawl_record.get("cycle")
-    tournament_id = brawl_record.get("tournament_id") or brawl_record.get("id")
-    created_date = brawl_record.get("created_date")
-
-    players = brawl_detail.get("players") or []
-
-    for p in players:
-        # Try several common key names for the player name
-        player_name = p.get("player") or p.get("name") or p.get("username")
-        if not player_name:
-            continue
-
-        # Try to confirm the guild, if present
-        p_guild_id = p.get("guild_id") or p.get("guild")
-        if p_guild_id is not None and str(p_guild_id) != str(guild_id):
-            continue
-
-        wins = p.get("wins", 0)
-        losses = p.get("losses", 0)
-        draws = p.get("draws", 0)
-
-        # Some responses include a points field per player
-        pts = p.get("pts", wins * 3 + draws)  # rough fallback
-
-        rows.append(
-            {
-                "player": player_name,
-                "cycle": cycle,
-                "tournament_id": tournament_id,
-                "created_date": created_date,
-                "wins": wins,
-                "losses": losses,
-                "draws": draws,
-                "pts": pts,
-            }
-        )
-
-    return rows
-
-
-def compute_player_stats(df: pd.DataFrame, num_brawls: int) -> pd.DataFrame:
-    if df.empty:
+    results = data.get("results", [])
+    if not results:
         return pd.DataFrame()
 
-    # cycles to use (window, e.g. last 20)
-    cycles_sorted = sorted(df["cycle"].unique(), reverse=True)
-    use_cycles = cycles_sorted[:num_brawls]
-    df_recent = df[df["cycle"].isin(use_cycles)].copy()
+    df = pd.DataFrame(results)
 
-    # core aggregates over the full window
-    grouped = df_recent.groupby("player").agg(
-        brawls_played=("cycle", "nunique"),
-        total_wins=("wins", "sum"),
-        total_losses=("losses", "sum"),
-        total_draws=("draws", "sum"),
-        last_cycle=("cycle", "max"),
-    )
+    # Make sure some core columns exist
+    for col in ["cycle", "tournament_id", "wins", "losses", "draws", "pts", "brawl_rank"]:
+        if col not in df.columns:
+            df[col] = 0
 
-    grouped["total_battles"] = (
-        grouped["total_wins"] + grouped["total_losses"] + grouped["total_draws"]
-    )
+    # Convert created_date to datetime for nicer sorting
+    if "created_date" in df.columns:
+        df["created_date"] = pd.to_datetime(df["created_date"], errors="coerce")
 
-    # overall win rate (fraction, not percent yet)
-    grouped["wr_overall"] = grouped["total_wins"] / grouped["total_battles"]
-    grouped["draw_rate"] = grouped["total_draws"] / grouped["total_battles"]
+    # Sort by cycle (most recent first)
+    if "cycle" in df.columns:
+        df = df.sort_values("cycle", ascending=False)
 
-    # recent 5 brawls inside the same window
-    recent_cycles = use_cycles[: min(5, len(use_cycles))]
-    df_recent5 = df_recent[df_recent["cycle"].isin(recent_cycles)]
+    # Tidy some numeric columns that sometimes come back as strings
+    for col in ["total_merits_payout", "member_merits_payout"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    grp5 = df_recent5.groupby("player").agg(
-        wins=("wins", "sum"),
-        losses=("losses", "sum"),
-        draws=("draws", "sum"),
-    )
-    grp5["battles"] = grp5["wins"] + grp5["losses"] + grp5["draws"]
-    grp5["wr_recent5"] = grp5["wins"] / grp5["battles"]
+    if "total_sps_payout" in df.columns:
+        df["total_sps_payout"] = pd.to_numeric(df["total_sps_payout"], errors="coerce")
 
-    # join recent 5 into main table
-    grouped = grouped.join(grp5["wr_recent5"], on="player")
-
-    # if a player did not play in the last 5 brawls, wr_recent5 will be NaN
-    # we can treat that as equal to overall for now (trend = 0)
-    grouped["wr_recent5"] = grouped["wr_recent5"].fillna(grouped["wr_overall"])
-
-    # trend in percentage points: last 5 vs overall window
-    grouped["trend_last5_vs_overall"] = (grouped["wr_recent5"] - grouped["wr_overall"]) * 100.0
-
-    # convert to human friendly percentages
-    grouped["win_rate"] = (grouped["wr_overall"] * 100.0).round(1)
-    grouped["recent_win_rate_5"] = (grouped["wr_recent5"] * 100.0).round(1)
-    grouped["trend_last5_vs_overall"] = grouped["trend_last5_vs_overall"].round(1)
-    grouped["draw_rate"] = (grouped["draw_rate"] * 100.0).round(1)
-
-    # drop internal columns
-    grouped = grouped.drop(columns=["wr_overall", "wr_recent5"])
-
-    # sort: best win rate first, then volume
-    grouped = grouped.sort_values(by=["win_rate", "total_battles"], ascending=[False, False])
-
-    # move important columns to the front
-    grouped.reset_index(inplace=True)  # bring player out of index
-    cols_order = [
-        "player",
-        "win_rate",
-        "recent_win_rate_5",
-        "trend_last5_vs_overall",
-        "brawls_played",
-        "total_battles",
-        "total_wins",
-        "total_losses",
-        "total_draws",
-        "last_cycle",
-        "draw_rate",
-    ]
-    # keep any extras at the end just in case
-    cols_order = [c for c in cols_order if c in grouped.columns] + [
-        c for c in grouped.columns if c not in cols_order
-    ]
-    grouped = grouped[cols_order]
-
-    return grouped
+    return df
 
 
-def main():
-    st.title("Splinterlands Guild Brawl Dashboard")
+@st.cache_data(ttl=300)
+def fetch_brawl_details(tournament_id: str, guild_id: str) -> dict:
+    """
+    Fetch a single brawl's details from /tournaments/find_brawl.
+    We rely on this having a 'players' array for recent brawls.
+    """
+    url = f"{API_BASE}/tournaments/find_brawl"
+    params = {"id": tournament_id, "guild_id": guild_id}
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    return resp.json()
 
-    st.sidebar.header("Settings")
-    default_guild_id = "9780675dc7e05224af937c37b30c3812d4e2ca30"
-    guild_id = st.sidebar.text_input("Guild ID", value=default_guild_id)
 
-    max_brawls_to_fetch = st.sidebar.slider(
-        "Max brawls to fetch from API",
-        min_value=5,
-        max_value=150,
-        value=40,
-        step=5,
-    )
+def build_player_brawl_rows(guild_id: str, brawls_df: pd.DataFrame, max_brawls: int) -> pd.DataFrame:
+    """
+    For the last `max_brawls` cycles in brawls_df, call find_brawl
+    and build a per player per brawl DataFrame.
 
-    window_brawls = st.sidebar.selectbox(
-        "Brawls window for stats",
-        options=[5, 10, 20, 40],
-        index=2,
-        help="How many recent brawls to use for the summary table",
-    )
+    Columns: cycle, tournament_id, player, wins, losses, draws
+    """
+    if brawls_df.empty:
+        return pd.DataFrame()
 
-    if st.sidebar.button("Refresh data"):
-        st.cache_data.clear()
+    # Limit to most recent `max_brawls` distinct cycles
+    cycles = sorted(brawls_df["cycle"].unique(), reverse=True)[:max_brawls]
+    recent_brawls = brawls_df[brawls_df["cycle"].isin(cycles)]
 
-    if not guild_id:
-        st.info("Enter a guild id to begin.")
-        return
+    rows = []
 
-    st.write(f"Guild ID: `{guild_id}`")
+    for _, row in recent_brawls.iterrows():
+        cycle = int(row["cycle"])
+        tournament_id = row["tournament_id"]
 
-    with st.spinner("Fetching guild brawl records..."):
         try:
-            records = get_guild_brawl_records(guild_id)
+            data = fetch_brawl_details(tournament_id, guild_id)
         except Exception as e:
-            st.error(f"Failed to fetch brawl records: {e}")
-            return
+            # If there is any problem with this brawl we just skip it
+            print(f"Failed to fetch details for {tournament_id}: {e}")
+            continue
 
-    if not records:
-        st.warning("No brawl records found for this guild.")
-        return
+        players = data.get("players", [])
+        if not players:
+            # Older brawls might not have player records
+            continue
 
-    records = records[:max_brawls_to_fetch]
-    st.write(f"Found {len(records)} brawls (showing newest first).")
-
-    records_df = pd.DataFrame(records)
-
-    st.subheader("Brawl history summary")
-    st.dataframe(
-        records_df[["cycle", "tournament_id", "name", "brawl_rank", "wins", "losses", "draws", "pts"]]
-        .sort_values("cycle", ascending=False),
-        width="stretch",
-        hide_index=True,
-    )
-
-    cache = load_cache()
-
-    all_player_rows: List[Dict[str, Any]] = []
-    newest_players_sample = None
-
-    with st.spinner("Fetching per player data for each brawl (using cache when possible)..."):
-        for idx, rec in enumerate(records, start=1):
-            tid = rec.get("tournament_id") or rec.get("id")
-            if not tid:
+        for p in players:
+            # The schema is not perfectly documented - we try common patterns
+            player_name = p.get("player") or p.get("name")
+            if not player_name:
                 continue
-            try:
-                detail = fetch_brawl_detail(tid, guild_id, cache)
-                rows = extract_player_rows(rec, detail, guild_id)
-                all_player_rows.extend(rows)
 
-                # capture sample players from the newest brawl for debugging
-                if idx == 1:
-                    newest_players_sample = (tid, detail.get("players", [])[:10])
-            except Exception as e:
-                st.write(f"Failed to fetch detail for {tid}: {e}")
+            wins = p.get("wins", 0)
+            losses = p.get("losses", 0)
+            draws = p.get("draws", 0)
 
-    if not all_player_rows:
-        st.warning("No player level data found. Use the raw players debug view below to inspect structure.")
-        if newest_players_sample is not None:
-            tid, sample = newest_players_sample
-            st.subheader(f"Raw players sample from newest brawl {tid}")
-            st.json(sample)
-        return
+            # Some variants might nest in a 'record' field
+            record = p.get("record")
+            if record and isinstance(record, dict):
+                wins = record.get("wins", wins)
+                losses = record.get("losses", losses)
+                draws = record.get("draws", draws)
 
-    players_df = pd.DataFrame(all_player_rows)
-    players_df["cycle"] = players_df["cycle"].astype(int)
+            rows.append(
+                {
+                    "cycle": cycle,
+                    "tournament_id": tournament_id,
+                    "player": player_name,
+                    "wins": int(wins or 0),
+                    "losses": int(losses or 0),
+                    "draws": int(draws or 0),
+                }
+            )
 
-    st.subheader("Per player per brawl data")
-    st.dataframe(
-        players_df.sort_values(["cycle", "player"], ascending=[False, True]),
-        width="stretch",
-        hide_index=True,
+    if not rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(rows)
+    return df
+
+
+# --------------------------
+# Stats computation
+# --------------------------
+
+def compute_player_stats(players_df: pd.DataFrame, window_brawls: int) -> pd.DataFrame:
+    """
+    Compute aggregate stats per player over the last `window_brawls`
+    distinct cycles present in players_df.
+
+    Returns columns:
+    player, win_rate_over_window, recent_win_rate_5,
+    wins, losses, draws, matches, brawls_played
+    """
+    if players_df.empty:
+        return pd.DataFrame()
+
+    # Determine which cycles count as the window
+    cycles = sorted(players_df["cycle"].unique(), reverse=True)
+    if not cycles:
+        return pd.DataFrame()
+
+    target_cycles = cycles[:window_brawls]
+    window_df = players_df[players_df["cycle"].isin(target_cycles)].copy()
+
+    if window_df.empty:
+        return pd.DataFrame()
+
+    # Aggregate over the full window
+    agg = (
+        window_df.groupby("player")
+        .agg(
+            wins=("wins", "sum"),
+            losses=("losses", "sum"),
+            draws=("draws", "sum"),
+            brawls_played=("cycle", "nunique"),
+        )
+        .reset_index()
     )
 
-    st.subheader(f"Player stats over last {window_brawls} brawls")
-    stats_df = compute_player_stats(players_df, window_brawls)
+    agg["matches"] = agg["wins"] + agg["losses"] + agg["draws"]
+    agg["win_rate_over_window"] = agg["wins"] / agg["matches"]
+    agg["win_rate_over_window"] = agg["win_rate_over_window"].fillna(0.0)
 
-    if stats_df.empty:
-        st.warning("Not enough data to compute stats.")
-        return
+    # Recent trend over last 5 brawls (or fewer if less available)
+    recent_cycles = target_cycles[:5]
+    recent_df = window_df[window_df["cycle"].isin(recent_cycles)]
 
-    st.dataframe(
-        stats_df,
-        width="stretch",
-        hide_index=True,
-        height=1000,   # tweak this up/down to taste
+    if not recent_df.empty:
+        recent_agg = (
+            recent_df.groupby("player")
+            .agg(
+                recent_wins=("wins", "sum"),
+                recent_losses=("losses", "sum"),
+                recent_draws=("draws", "sum"),
+            )
+            .reset_index()
+        )
+        recent_agg["recent_matches"] = (
+            recent_agg["recent_wins"]
+            + recent_agg["recent_losses"]
+            + recent_agg["recent_draws"]
+        )
+        recent_agg["recent_win_rate_5"] = (
+            recent_agg["recent_wins"] / recent_agg["recent_matches"]
+        )
+        recent_agg["recent_win_rate_5"] = recent_agg["recent_win_rate_5"].fillna(0.0)
+
+        agg = agg.merge(recent_agg[["player", "recent_win_rate_5"]], on="player", how="left")
+    else:
+        agg["recent_win_rate_5"] = 0.0
+
+    # Order columns for readability
+    agg = agg[
+        [
+            "player",
+            "win_rate_over_window",
+            "recent_win_rate_5",
+            "wins",
+            "losses",
+            "draws",
+            "matches",
+            "brawls_played",
+        ]
+    ]
+
+    # Sort by overall win rate, then matches played
+    agg = agg.sort_values(
+        ["win_rate_over_window", "matches"], ascending=[False, False]
     )
 
-    if newest_players_sample is not None and st.checkbox("Show raw players payload for newest brawl"):
-        tid, sample = newest_players_sample
-        st.subheader(f"Raw players sample from newest brawl {tid}")
-        st.json(sample)
+    return agg
 
 
-if __name__ == "__main__":
-    main()
+# --------------------------
+# Streamlit app
+# --------------------------
+
+st.set_page_config(
+    page_title="Splinterlands Guild Brawl Dashboard",
+    layout="wide",
+)
+
+st.title("Splinterlands Guild Brawl Dashboard")
+
+st.markdown(
+    "View guild brawl history, drill into a single brawl, and see player performance trends."
+)
+
+guild_id = st.text_input("Guild ID", value=DEFAULT_GUILD_ID)
+
+window_brawls = st.slider(
+    "Number of recent brawls to analyze for player stats and trends",
+    min_value=5,
+    max_value=40,
+    value=20,
+    step=5,
+)
+
+if st.button("Load data") or guild_id:
+    if not guild_id:
+        st.error("Please enter a guild id.")
+        st.stop()
+
+    with st.spinner("Fetching brawl history..."):
+        brawls_df = fetch_guild_brawls(guild_id)
+
+    if brawls_df.empty:
+        st.warning("No brawl records found for that guild id.")
+        st.stop()
+
+    with st.spinner("Fetching player data for recent brawls..."):
+        players_df = build_player_brawl_rows(
+            guild_id=guild_id,
+            brawls_df=brawls_df,
+            max_brawls=MAX_BRAWLS_FOR_PLAYERS,
+        )
+
+    # Tabs for layout
+    tab1, tab2, tab3 = st.tabs(
+        ["Brawl history", "Player stats", "Guild trends"]
+    )
+
+    # ---------------------
+    # Tab 1: brawl history + drilldown
+    # ---------------------
+    with tab1:
+        st.subheader("Brawl history summary")
+
+        # Pick subset of columns for the table
+        history_cols = [
+            col
+            for col in [
+                "cycle",
+                "created_date",
+                "tournament_id",
+                "brawl_rank",
+                "wins",
+                "losses",
+                "draws",
+                "pts",
+                "total_merits_payout",
+                "total_sps_payout",
+                "auto_wins",
+            ]
+            if col in brawls_df.columns
+        ]
+        history_df = brawls_df[history_cols].copy()
+
+        st.dataframe(
+            history_df,
+            width="stretch",
+            hide_index=True,
+            height=400,
+        )
+
+        st.markdown("### Drill down into a single brawl")
+
+        cycles = sorted(history_df["cycle"].unique(), reverse=True)
+        selected_cycle = st.selectbox(
+            "Select a brawl cycle to see guild member results",
+            options=cycles,
+            index=0,
+        )
+
+        if players_df.empty:
+            st.info("No per player data available for recent brawls.")
+        else:
+            brawl_detail_df = players_df[players_df["cycle"] == selected_cycle].copy()
+
+            if brawl_detail_df.empty:
+                st.info("No player data found for that specific brawl.")
+            else:
+                # Order by best performance
+                brawl_detail_df["matches"] = (
+                    brawl_detail_df["wins"]
+                    + brawl_detail_df["losses"]
+                    + brawl_detail_df["draws"]
+                )
+                brawl_detail_df["win_rate"] = (
+                    brawl_detail_df["wins"] / brawl_detail_df["matches"]
+                ).fillna(0.0)
+
+                brawl_detail_df = brawl_detail_df.sort_values(
+                    ["win_rate", "wins", "losses"],
+                    ascending=[False, False, True],
+                )
+
+                st.dataframe(
+                    brawl_detail_df[
+                        ["player", "wins", "losses", "draws", "matches", "win_rate"]
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                    height=500,
+                )
+
+    # ---------------------
+    # Tab 2: player stats over window
+    # ---------------------
+    with tab2:
+        st.subheader(f"Player stats over last {window_brawls} brawls")
+
+        if players_df.empty:
+            st.warning("No per player data available to compute stats.")
+        else:
+            stats_df = compute_player_stats(players_df, window_brawls)
+
+            if stats_df.empty:
+                st.warning("Not enough data to compute player stats.")
+            else:
+                # Format win rates as percentages for display
+                display_df = stats_df.copy()
+                display_df["win_rate_over_window"] = (
+                    display_df["win_rate_over_window"] * 100
+                ).round(1)
+                display_df["recent_win_rate_5"] = (
+                    display_df["recent_win_rate_5"] * 100
+                ).round(1)
+
+                display_df = display_df.rename(
+                    columns={
+                        "win_rate_over_window": f"win_rate_last_{window_brawls}_brawls_pct",
+                        "recent_win_rate_5": "win_rate_last_5_brawls_pct",
+                    }
+                )
+
+                st.dataframe(
+                    display_df,
+                    width="stretch",
+                    hide_index=True,
+                    height=900,  # tall enough to show a lot of rows
+                )
+
+    # ---------------------
+    # Tab 3: guild level trends
+    # ---------------------
+    with tab3:
+        st.subheader(f"Guild trends over last {window_brawls} brawls")
+
+        trend_df = brawls_df.copy()
+        trend_df = trend_df.sort_values("cycle")
+
+        # Limit to same analysis window
+        cycles_all = sorted(trend_df["cycle"].unique())
+        target_cycles = cycles_all[-window_brawls:]
+        trend_df = trend_df[trend_df["cycle"].isin(target_cycles)]
+
+        if trend_df.empty:
+            st.warning("Not enough data to draw trend plots.")
+        else:
+            trend_df["matches"] = (
+                trend_df["wins"] + trend_df["losses"] + trend_df["draws"]
+            )
+            trend_df["win_rate"] = trend_df["wins"] / trend_df["matches"]
+            trend_df["win_rate"] = trend_df["win_rate"].fillna(0.0)
+
+            st.markdown("#### Wins vs losses by brawl cycle")
+            st.line_chart(
+                trend_df.set_index("cycle")[["wins", "losses"]]
+            )
+
+            st.markdown("#### Win rate by brawl cycle")
+            st.line_chart(
+                trend_df.set_index("cycle")[["win_rate"]]
+            )
 
